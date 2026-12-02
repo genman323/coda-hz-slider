@@ -1,0 +1,953 @@
+name: Build HZ Slider APK
+
+# Paste this whole file into your repo as: .github/workflows/build.yml
+# It writes the Android project, compiles it, and publishes HZ-Slider.apk
+# under Releases (and as a downloadable build artifact).
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          mkdir -p app
+          cat > app/build.gradle <<'HZSLIDER_EOF_0'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.hzslider.quest'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.hzslider.quest'
+                  minSdk 26
+                  targetSdk 29
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+
+              packaging {
+                  resources {
+                      pickFirsts += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF']
+                  }
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.annotation:annotation:1.9.1'
+
+              // Wireless-debugging pairing + ADB shell
+              implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
+              implementation 'com.github.MuntashirAkon:sun-security-android:1.1'
+              implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:6.1'
+
+              // Shizuku
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          HZSLIDER_EOF_0
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'HZSLIDER_EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+              <uses-feature
+                  android:name="android.hardware.vr.headtracking"
+                  android:required="false" />
+
+              <application
+                  android:name=".App"
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Coda HZ Slider"
+                  android:theme="@style/AppTheme">
+
+                  <meta-data
+                      android:name="com.oculus.supportedDevices"
+                      android:value="all" />
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|density|uiMode"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          HZSLIDER_EOF_1
+          mkdir -p app/src/main/java/com/hzslider/quest
+          cat > app/src/main/java/com/hzslider/quest/AdbConnectionManager.java <<'HZSLIDER_EOF_2'
+          package com.hzslider.quest;
+
+          import android.content.Context;
+          import android.os.Build;
+          import android.sun.misc.BASE64Encoder;
+          import android.sun.security.provider.X509Factory;
+          import android.sun.security.x509.AlgorithmId;
+          import android.sun.security.x509.CertificateAlgorithmId;
+          import android.sun.security.x509.CertificateExtensions;
+          import android.sun.security.x509.CertificateIssuerName;
+          import android.sun.security.x509.CertificateSerialNumber;
+          import android.sun.security.x509.CertificateSubjectName;
+          import android.sun.security.x509.CertificateValidity;
+          import android.sun.security.x509.CertificateVersion;
+          import android.sun.security.x509.CertificateX509Key;
+          import android.sun.security.x509.KeyIdentifier;
+          import android.sun.security.x509.PrivateKeyUsageExtension;
+          import android.sun.security.x509.SubjectKeyIdentifierExtension;
+          import android.sun.security.x509.X500Name;
+          import android.sun.security.x509.X509CertImpl;
+          import android.sun.security.x509.X509CertInfo;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.security.KeyFactory;
+          import java.security.KeyPair;
+          import java.security.KeyPairGenerator;
+          import java.security.PrivateKey;
+          import java.security.PublicKey;
+          import java.security.SecureRandom;
+          import java.security.cert.Certificate;
+          import java.security.cert.CertificateFactory;
+          import java.security.spec.PKCS8EncodedKeySpec;
+          import java.util.Date;
+          import java.util.Random;
+
+          import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+
+          /** Keeps one RSA key + certificate on disk so the pairing survives app restarts. */
+          public class AdbConnectionManager extends AbsAdbConnectionManager {
+              private static AbsAdbConnectionManager INSTANCE;
+
+              public static synchronized AbsAdbConnectionManager getInstance(Context context) throws Exception {
+                  if (INSTANCE == null) {
+                      INSTANCE = new AdbConnectionManager(context.getApplicationContext());
+                  }
+                  return INSTANCE;
+              }
+
+              private PrivateKey mPrivateKey;
+              private Certificate mCertificate;
+
+              private AdbConnectionManager(Context context) throws Exception {
+                  setApi(Build.VERSION.SDK_INT);
+                  mPrivateKey = readPrivateKey(context);
+                  mCertificate = readCertificate(context);
+                  if (mPrivateKey == null || mCertificate == null) {
+                      KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+                      kpg.initialize(2048, SecureRandom.getInstance("SHA1PRNG"));
+                      KeyPair pair = kpg.generateKeyPair();
+                      PublicKey publicKey = pair.getPublic();
+                      mPrivateKey = pair.getPrivate();
+
+                      String subject = "CN=HZ Slider";
+                      String algorithmName = "SHA512withRSA";
+                      long expiry = System.currentTimeMillis() + 10L * 365L * 86400000L;
+                      CertificateExtensions ext = new CertificateExtensions();
+                      ext.set("SubjectKeyIdentifier", new SubjectKeyIdentifierExtension(
+                              new KeyIdentifier(publicKey).getIdentifier()));
+                      X500Name name = new X500Name(subject);
+                      Date notBefore = new Date();
+                      Date notAfter = new Date(expiry);
+                      ext.set("PrivateKeyUsage", new PrivateKeyUsageExtension(notBefore, notAfter));
+                      CertificateValidity validity = new CertificateValidity(notBefore, notAfter);
+                      X509CertInfo info = new X509CertInfo();
+                      info.set("version", new CertificateVersion(2));
+                      info.set("serialNumber", new CertificateSerialNumber(new Random().nextInt() & Integer.MAX_VALUE));
+                      info.set("algorithmID", new CertificateAlgorithmId(AlgorithmId.get(algorithmName)));
+                      info.set("subject", new CertificateSubjectName(name));
+                      info.set("key", new CertificateX509Key(publicKey));
+                      info.set("validity", validity);
+                      info.set("issuer", new CertificateIssuerName(name));
+                      info.set("extensions", ext);
+                      X509CertImpl cert = new X509CertImpl(info);
+                      cert.sign(mPrivateKey, algorithmName);
+                      mCertificate = cert;
+
+                      writePrivateKey(context, mPrivateKey);
+                      writeCertificate(context, mCertificate);
+                  }
+              }
+
+              @Override
+              protected PrivateKey getPrivateKey() {
+                  return mPrivateKey;
+              }
+
+              @Override
+              protected Certificate getCertificate() {
+                  return mCertificate;
+              }
+
+              @Override
+              protected String getDeviceName() {
+                  return "HZ Slider";
+              }
+
+              private static Certificate readCertificate(Context context) throws Exception {
+                  File f = new File(context.getFilesDir(), "cert.pem");
+                  if (!f.exists()) return null;
+                  try (InputStream in = new FileInputStream(f)) {
+                      return CertificateFactory.getInstance("X.509").generateCertificate(in);
+                  }
+              }
+
+              private static void writeCertificate(Context context, Certificate cert) throws Exception {
+                  File f = new File(context.getFilesDir(), "cert.pem");
+                  BASE64Encoder encoder = new BASE64Encoder();
+                  try (OutputStream os = new FileOutputStream(f)) {
+                      os.write(X509Factory.BEGIN_CERT.getBytes(StandardCharsets.UTF_8));
+                      os.write('\n');
+                      encoder.encode(cert.getEncoded(), os);
+                      os.write('\n');
+                      os.write(X509Factory.END_CERT.getBytes(StandardCharsets.UTF_8));
+                  }
+              }
+
+              private static PrivateKey readPrivateKey(Context context) throws Exception {
+                  File f = new File(context.getFilesDir(), "private.key");
+                  if (!f.exists()) return null;
+                  byte[] bytes = new byte[(int) f.length()];
+                  try (InputStream in = new FileInputStream(f)) {
+                      int off = 0;
+                      while (off < bytes.length) {
+                          int n = in.read(bytes, off, bytes.length - off);
+                          if (n < 0) break;
+                          off += n;
+                      }
+                  }
+                  return KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(bytes));
+              }
+
+              private static void writePrivateKey(Context context, PrivateKey key) throws IOException {
+                  File f = new File(context.getFilesDir(), "private.key");
+                  try (OutputStream os = new FileOutputStream(f)) {
+                      os.write(key.getEncoded());
+                  }
+              }
+          }
+          HZSLIDER_EOF_2
+          mkdir -p app/src/main/java/com/hzslider/quest
+          cat > app/src/main/java/com/hzslider/quest/App.java <<'HZSLIDER_EOF_3'
+          package com.hzslider.quest;
+
+          import android.app.Application;
+          import android.content.Context;
+          import android.os.Build;
+
+          import org.lsposed.hiddenapibypass.HiddenApiBypass;
+
+          import io.github.muntashirakon.adb.PRNGFixes;
+
+          public class App extends Application {
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  PRNGFixes.apply();
+              }
+
+              @Override
+              protected void attachBaseContext(Context base) {
+                  super.attachBaseContext(base);
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      HiddenApiBypass.addHiddenApiExemptions("L");
+                  }
+              }
+          }
+          HZSLIDER_EOF_3
+          mkdir -p app/src/main/java/com/hzslider/quest
+          cat > app/src/main/java/com/hzslider/quest/MainActivity.java <<'HZSLIDER_EOF_4'
+          package com.hzslider.quest;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputFilter;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+
+              static final String DEFAULT_TEMPLATE = "setprop debug.oculus.refreshRate {HZ}";
+              static final int REQ_SHIZUKU = 4242;
+              static final int MIN_HZ = 15;
+              static final int MAX_HZ = 120;
+              static final String LOCAL = "127.0.0.1";
+
+              static final int C_BG = 0xFF0B0F1A;
+              static final int C_FIELD = 0xFF141A2B;
+              static final int C_LINE = 0xFF232B42;
+              static final int C_ACC = 0xFF8FA3FF;
+              static final int C_TEXT = 0xFFD8DCEB;
+              static final int C_DIM = 0xFF6B7390;
+              static final int C_ERR = 0xFFE08A97;
+
+              private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+              private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+              private SharedPreferences prefs;
+              private FrameLayout root;
+              private TextView statusView;
+              private TextView hzView;
+              private boolean onSetup = false;
+
+              private EditText pairPortField, pairCodeField, connectPortField, templateField;
+
+              private final ExecutorService io = Executors.newSingleThreadExecutor();
+              private final Handler ui = new Handler(Looper.getMainLooper());
+
+              private final Shizuku.OnRequestPermissionResultListener permListener =
+                      new Shizuku.OnRequestPermissionResultListener() {
+                          @Override
+                          public void onRequestPermissionResult(int requestCode, final int grantResult) {
+                              if (requestCode != REQ_SHIZUKU) return;
+                              runOnUiThread(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                                          finishSetup("shizuku");
+                                      } else {
+                                          setStatus("Shizuku permission denied", true);
+                                      }
+                                  }
+                              });
+                          }
+                      };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("hz", MODE_PRIVATE);
+                  getWindow().setStatusBarColor(C_BG);
+                  getWindow().setNavigationBarColor(C_BG);
+                  root = new FrameLayout(this);
+                  root.setBackgroundColor(C_BG);
+                  setContentView(root);
+                  try {
+                      Shizuku.addRequestPermissionResultListener(permListener);
+                  } catch (Throwable ignored) {
+                  }
+                  if (prefs.getBoolean("setup_done", false)) showMain();
+                  else showSetup(false);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  try {
+                      Shizuku.removeRequestPermissionResultListener(permListener);
+                  } catch (Throwable ignored) {
+                  }
+                  io.shutdown();
+                  super.onDestroy();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (onSetup && prefs.getBoolean("setup_done", false)) {
+                      saveTemplate();
+                      showMain();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              // ---------------------------------------------------------------- main
+
+              private void showMain() {
+                  onSetup = false;
+                  LinearLayout col = newPage();
+                  col.addView(title());
+
+                  int hz = Math.max(MIN_HZ, Math.min(MAX_HZ, prefs.getInt("hz", 90)));
+
+                  hzView = text(String.valueOf(hz), 96, C_TEXT);
+                  hzView.setGravity(Gravity.CENTER);
+                  col.addView(hzView, lp(WRAP, 56));
+                  TextView unit = text("hz", 16, C_DIM);
+                  unit.setGravity(Gravity.CENTER);
+                  col.addView(unit, lp(WRAP, 0));
+
+                  SeekBar seek = new SeekBar(this);
+                  seek.setMax(MAX_HZ - MIN_HZ);
+                  seek.setProgress(hz - MIN_HZ);
+                  seek.setProgressDrawable(getDrawable(R.drawable.seek_track));
+                  seek.setThumb(getDrawable(R.drawable.seek_thumb));
+                  seek.setSplitTrack(false);
+                  seek.setPadding(dp(20), 0, dp(20), 0);
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
+                          hzView.setText(String.valueOf(progress + MIN_HZ));
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar s) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar s) {
+                          apply(s.getProgress() + MIN_HZ);
+                      }
+                  });
+                  col.addView(seek, lp(dp(56), 40));
+
+                  LinearLayout ends = new LinearLayout(this);
+                  ends.setPadding(dp(8), 0, dp(8), 0);
+                  TextView lo = text(String.valueOf(MIN_HZ), 12, C_DIM);
+                  TextView hi = text(String.valueOf(MAX_HZ), 12, C_DIM);
+                  hi.setGravity(Gravity.END);
+                  ends.addView(lo, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  ends.addView(hi, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                  col.addView(ends, lp(WRAP, 0));
+
+                  statusView = text(prefs.getString("mode", "").isEmpty() ? "not connected" : " ", 13, C_DIM);
+                  statusView.setGravity(Gravity.CENTER);
+                  col.addView(statusView, lp(WRAP, 32));
+
+                  Button conn = button("connection", false, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          showSetup(true);
+                      }
+                  });
+                  col.addView(conn, lp(dp(48), 32));
+              }
+
+              private void apply(final int hz) {
+                  prefs.edit().putInt("hz", hz).apply();
+                  final String mode = prefs.getString("mode", "");
+                  final String cmd = prefs.getString("template", DEFAULT_TEMPLATE).replace("{HZ}", String.valueOf(hz));
+                  setStatus("applying " + hz, false);
+                  io.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              final String out = ShellRunner.run(getApplicationContext(), mode, cmd);
+                              post(hz + " hz" + (out.isEmpty() ? "" : "\n" + out), false);
+                          } catch (Throwable t) {
+                              post(describe(t), true);
+                          }
+                      }
+                  });
+              }
+
+              // ---------------------------------------------------------------- setup
+
+              private void showSetup(final boolean fromMain) {
+                  onSetup = true;
+                  LinearLayout col = newPage();
+                  col.addView(title());
+
+                  col.addView(text("Wireless debugging", 16, C_TEXT), lp(WRAP, 32));
+                  col.addView(text("Developer settings > Wireless debugging > Pair with code", 12, C_DIM), lp(WRAP, 2));
+                  pairPortField = field("pairing port", InputType.TYPE_CLASS_NUMBER, 5);
+                  pairCodeField = field("pairing code", InputType.TYPE_CLASS_NUMBER, 6);
+                  col.addView(pairPortField, lp(dp(48), 12));
+                  col.addView(pairCodeField, lp(dp(48), 8));
+                  col.addView(button("pair", true, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          doPair();
+                      }
+                  }), lp(dp(48), 8));
+                  connectPortField = field("connect port (if already paired)", InputType.TYPE_CLASS_NUMBER, 5);
+                  col.addView(connectPortField, lp(dp(48), 16));
+                  col.addView(button("connect", false, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          doConnect();
+                      }
+                  }), lp(dp(48), 8));
+
+                  col.addView(text("Shizuku", 16, C_TEXT), lp(WRAP, 32));
+                  col.addView(button("use shizuku", true, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          doShizuku();
+                      }
+                  }), lp(dp(48), 8));
+
+                  col.addView(text("Command", 16, C_TEXT), lp(WRAP, 32));
+                  templateField = field("command", InputType.TYPE_CLASS_TEXT, 200);
+                  templateField.setTypeface(Typeface.MONOSPACE);
+                  templateField.setText(prefs.getString("template", DEFAULT_TEMPLATE));
+                  col.addView(templateField, lp(dp(48), 8));
+                  col.addView(text("{HZ} = slider value", 12, C_DIM), lp(WRAP, 4));
+
+                  statusView = text(" ", 13, C_DIM);
+                  col.addView(statusView, lp(WRAP, 20));
+
+                  col.addView(button(fromMain ? "back" : "skip", false, new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          saveTemplate();
+                          prefs.edit().putBoolean("setup_done", true).apply();
+                          showMain();
+                      }
+                  }), lp(dp(48), 16));
+              }
+
+              private void doPair() {
+                  String portText = pairPortField.getText().toString().trim();
+                  final String code = pairCodeField.getText().toString().trim();
+                  if (portText.isEmpty() || code.length() != 6) {
+                      setStatus("need port and 6 digit code", true);
+                      return;
+                  }
+                  final int port;
+                  try {
+                      port = Integer.parseInt(portText);
+                  } catch (NumberFormatException e) {
+                      setStatus("bad port", true);
+                      return;
+                  }
+                  saveTemplate();
+                  setStatus("pairing", false);
+                  io.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              AbsAdbConnectionManager m = AdbConnectionManager.getInstance(getApplicationContext());
+                              m.pair(LOCAL, port, code);
+                              post("paired, connecting", false);
+                              boolean ok = false;
+                              try {
+                                  ok = m.autoConnect(getApplicationContext(), 10000);
+                              } catch (Throwable ignored) {
+                              }
+                              if (ok) {
+                                  ui.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          finishSetup("adb");
+                                      }
+                                  });
+                              } else {
+                                  post("paired, but no auto connect. enter the connect port and tap connect", true);
+                              }
+                          } catch (Throwable t) {
+                              post("pairing failed: " + describe(t), true);
+                          }
+                      }
+                  });
+              }
+
+              private void doConnect() {
+                  final int port;
+                  try {
+                      port = Integer.parseInt(connectPortField.getText().toString().trim());
+                  } catch (NumberFormatException e) {
+                      setStatus("enter the connect port", true);
+                      return;
+                  }
+                  saveTemplate();
+                  setStatus("connecting", false);
+                  io.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              AbsAdbConnectionManager m = AdbConnectionManager.getInstance(getApplicationContext());
+                              if (m.connect(LOCAL, port)) {
+                                  ui.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          finishSetup("adb");
+                                      }
+                                  });
+                              } else {
+                                  post("could not connect", true);
+                              }
+                          } catch (Throwable t) {
+                              post("connect failed: " + describe(t), true);
+                          }
+                      }
+                  });
+              }
+
+              private void doShizuku() {
+                  saveTemplate();
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          setStatus("shizuku is not running", true);
+                      } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                          finishSetup("shizuku");
+                      } else if (Shizuku.shouldShowRequestPermissionRationale()) {
+                          setStatus("blocked. allow this app inside Shizuku", true);
+                      } else {
+                          setStatus("waiting for shizuku", false);
+                          Shizuku.requestPermission(REQ_SHIZUKU);
+                      }
+                  } catch (Throwable t) {
+                      setStatus("shizuku unavailable: " + describe(t), true);
+                  }
+              }
+
+              private void finishSetup(String mode) {
+                  saveTemplate();
+                  prefs.edit().putBoolean("setup_done", true).putString("mode", mode).apply();
+                  showMain();
+              }
+
+              private void saveTemplate() {
+                  if (templateField == null) return;
+                  String t = templateField.getText().toString().trim();
+                  if (t.isEmpty()) t = DEFAULT_TEMPLATE;
+                  prefs.edit().putString("template", t).apply();
+              }
+
+              // ---------------------------------------------------------------- helpers
+
+              private void post(final String msg, final boolean error) {
+                  ui.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          setStatus(msg, error);
+                      }
+                  });
+              }
+
+              private void setStatus(String msg, boolean error) {
+                  if (statusView == null) return;
+                  statusView.setText(msg);
+                  statusView.setTextColor(error ? C_ERR : C_DIM);
+              }
+
+              private static String describe(Throwable t) {
+                  String m = t.getMessage();
+                  return (m == null || m.isEmpty()) ? t.getClass().getSimpleName() : m;
+              }
+
+              private int dp(float v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              private LinearLayout newPage() {
+                  root.removeAllViews();
+                  ScrollView sv = new ScrollView(this);
+                  sv.setFillViewport(true);
+                  LinearLayout outer = new LinearLayout(this);
+                  outer.setOrientation(LinearLayout.VERTICAL);
+                  outer.setGravity(Gravity.CENTER_HORIZONTAL);
+                  outer.setPadding(dp(16), dp(24), dp(16), dp(40));
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  int w = Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(520));
+                  outer.addView(col, new LinearLayout.LayoutParams(w, WRAP));
+                  sv.addView(outer, new ViewGroup.LayoutParams(MATCH, WRAP));
+                  root.addView(sv, new FrameLayout.LayoutParams(MATCH, MATCH));
+                  return col;
+              }
+
+              private TextView title() {
+                  TextView t = text("coda hz slider", 12, C_DIM);
+                  t.setLetterSpacing(0.12f);
+                  return t;
+              }
+
+              private TextView text(String s, float sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  return t;
+              }
+
+              private GradientDrawable box(int fill, int stroke) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(fill);
+                  g.setCornerRadius(dp(8));
+                  if (stroke != 0) g.setStroke(dp(1), stroke);
+                  return g;
+              }
+
+              private Button button(String label, boolean primary, View.OnClickListener click) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextSize(15);
+                  b.setTextColor(primary ? C_BG : C_TEXT);
+                  b.setBackground(primary ? box(C_ACC, 0) : box(C_FIELD, C_LINE));
+                  b.setOnClickListener(click);
+                  return b;
+              }
+
+              private EditText field(String hint, int inputType, int maxLen) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setHintTextColor(C_DIM);
+                  e.setTextColor(C_TEXT);
+                  e.setTextSize(15);
+                  e.setSingleLine(true);
+                  e.setInputType(inputType);
+                  e.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
+                  e.setPadding(dp(14), 0, dp(14), 0);
+                  e.setBackground(box(C_FIELD, C_LINE));
+                  return e;
+              }
+
+              private LinearLayout.LayoutParams lp(int height, int topDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MATCH, height);
+                  p.topMargin = dp(topDp);
+                  return p;
+              }
+          }
+          HZSLIDER_EOF_4
+          mkdir -p app/src/main/java/com/hzslider/quest
+          cat > app/src/main/java/com/hzslider/quest/ShellRunner.java <<'HZSLIDER_EOF_5'
+          package com.hzslider.quest;
+
+          import android.content.Context;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.lang.reflect.Method;
+          import java.nio.charset.StandardCharsets;
+
+          import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+          import io.github.muntashirakon.adb.AdbStream;
+          import rikka.shizuku.Shizuku;
+
+          /** Runs one shell command either through wireless-debugging ADB or through Shizuku. */
+          public final class ShellRunner {
+              private ShellRunner() {}
+
+              public static String run(Context ctx, String mode, String command) throws Exception {
+                  if ("shizuku".equals(mode)) return runShizuku(command);
+                  if ("adb".equals(mode)) return runAdb(ctx, command);
+                  throw new IllegalStateException("No connection method chosen yet. Open Connection settings.");
+              }
+
+              private static String runAdb(Context ctx, String command) throws Exception {
+                  AbsAdbConnectionManager m = AdbConnectionManager.getInstance(ctx);
+                  if (!m.isConnected()) {
+                      boolean ok = false;
+                      try {
+                          ok = m.autoConnect(ctx, 8000);
+                      } catch (Throwable ignored) {
+                      }
+                      if (!ok) {
+                          throw new IOException("Not connected. Turn on Wireless debugging, then open Connection settings and tap Connect.");
+                      }
+                  }
+                  AdbStream stream = m.openStream("shell:" + command);
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  try {
+                      InputStream in = stream.openInputStream();
+                      byte[] buf = new byte[1024];
+                      try {
+                          int n;
+                          while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                      } catch (IOException endOfStream) {
+                          // the shell closes the stream when the command is done
+                      }
+                  } finally {
+                      try {
+                          stream.close();
+                      } catch (Throwable ignored) {
+                      }
+                  }
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+              }
+
+              private static String runShizuku(String command) throws Exception {
+                  if (!Shizuku.pingBinder()) {
+                      throw new IllegalStateException("Shizuku isn't running. Start it, then try again.");
+                  }
+                  Method newProcess = Shizuku.class.getDeclaredMethod(
+                          "newProcess", String[].class, String[].class, String.class);
+                  newProcess.setAccessible(true);
+                  Process p = (Process) newProcess.invoke(null,
+                          new Object[]{new String[]{"sh", "-c", command}, null, null});
+                  String stdout = readAll(p.getInputStream());
+                  String stderr = readAll(p.getErrorStream());
+                  p.waitFor();
+                  String all = (stdout + "\n" + stderr).trim();
+                  return all;
+              }
+
+              private static String readAll(InputStream in) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[1024];
+                  int n;
+                  while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                  return new String(out.toByteArray(), StandardCharsets.UTF_8);
+              }
+          }
+          HZSLIDER_EOF_5
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'HZSLIDER_EOF_6'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#0B0F1A"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#8FA3FF"
+                  android:pathData="M30,50h48v8h-48z" />
+              <path
+                  android:fillColor="#D8DCEB"
+                  android:pathData="M62,40m-10,0a10,10 0 1,0 20,0a10,10 0 1,0 -20,0" />
+          </vector>
+          HZSLIDER_EOF_6
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/seek_thumb.xml <<'HZSLIDER_EOF_7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#D8DCEB" />
+              <size android:width="36dp" android:height="36dp" />
+          </shape>
+          HZSLIDER_EOF_7
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/seek_track.xml <<'HZSLIDER_EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:id="@android:id/background">
+                  <shape android:shape="rectangle">
+                      <corners android:radius="4dp" />
+                      <solid android:color="#1A2033" />
+                      <size android:height="8dp" />
+                  </shape>
+              </item>
+              <item android:id="@android:id/progress">
+                  <clip>
+                      <shape android:shape="rectangle">
+                          <corners android:radius="4dp" />
+                          <solid android:color="#8FA3FF" />
+                          <size android:height="8dp" />
+                      </shape>
+                  </clip>
+              </item>
+          </layer-list>
+          HZSLIDER_EOF_8
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/styles.xml <<'HZSLIDER_EOF_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:colorAccent">#8FA3FF</item>
+                  <item name="android:textColorPrimary">#D8DCEB</item>
+              </style>
+          </resources>
+          HZSLIDER_EOF_9
+          cat > build.gradle <<'HZSLIDER_EOF_10'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          HZSLIDER_EOF_10
+          cat > gradle.properties <<'HZSLIDER_EOF_11'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          HZSLIDER_EOF_11
+          cat > settings.gradle <<'HZSLIDER_EOF_12'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://jitpack.io' }
+              }
+          }
+          rootProject.name = 'HZSlider'
+          include ':app'
+          HZSLIDER_EOF_12
+
+      - name: Build
+        working-directory: proj
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: cp proj/app/build/outputs/apk/debug/app-debug.apk HZ-Slider.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HZ-Slider-APK
+          path: HZ-Slider.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: HZ Slider build ${{ github.run_number }}
+          files: HZ-Slider.apk
