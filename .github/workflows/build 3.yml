@@ -1,9 +1,5 @@
 name: Build shizuku sliderrr
 
-# Paste this whole file into your repo as: .github/workflows/build.yml
-# It writes the Android project, compiles it, and publishes shizuku-sliderrr.apk
-# under Releases (and as a downloadable build artifact).
-
 on:
   push:
   workflow_dispatch:
