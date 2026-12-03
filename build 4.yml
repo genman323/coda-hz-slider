@@ -1,0 +1,651 @@
+name: Build shizuku sliderrr
+
+# Paste this whole file into your repo as: .github/workflows/build.yml
+# It writes the Android project, compiles it, and publishes shizuku-sliderrr.apk
+# under Releases (and as a downloadable build artifact).
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Write project files
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          mkdir -p app
+          cat > app/build.gradle <<'HZSLIDER_EOF_0'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.hzslider.quest'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.hzslider.quest'
+                  minSdk 26
+                  targetSdk 29
+                  versionCode 4
+                  versionName '1.3'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          HZSLIDER_EOF_0
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'HZSLIDER_EOF_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature
+                  android:name="android.hardware.vr.headtracking"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="shizuku sliderrr"
+                  android:theme="@style/AppTheme">
+
+                  <meta-data
+                      android:name="com.oculus.supportedDevices"
+                      android:value="all" />
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden|density|uiMode"
+                      android:exported="true">
+                      <layout
+                          android:defaultWidth="500dp"
+                          android:defaultHeight="500dp" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          HZSLIDER_EOF_1
+          mkdir -p app/src/main/java/com/hzslider/quest
+          cat > app/src/main/java/com/hzslider/quest/MainActivity.java <<'HZSLIDER_EOF_2'
+          package com.hzslider.quest;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.res.ColorStateList;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.lang.reflect.Method;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+
+              static final int MIN = 15;
+              static final int MAX = 120;
+              static final int REQ = 1;
+              static final int SETTLE_MS = 400;
+
+              static final int BG = 0xFF0B0F1A;
+              static final int TEXT = 0xFFFFFFFF;
+              static final int DIM = 0xFF7D86A3;
+              static final int SHIZUKU = 0xFF536DFE;
+              static final int ERROR = 0xFFE57373;
+
+              // where the six pictures sit (fractions of the window), how big, and how tilted
+              static final float[] PIC_X = {0.18f, 0.80f, 0.50f, 0.12f, 0.88f, 0.56f};
+              static final float[] PIC_Y = {0.14f, 0.10f, 0.40f, 0.64f, 0.60f, 0.90f};
+              static final float[] PIC_SIZE = {1.0f, 0.7f, 1.3f, 0.8f, 1.1f, 0.9f};
+              static final float[] PIC_TILT = {-14f, 22f, 6f, 31f, -27f, -8f};
+
+              SharedPreferences prefs;
+              TextView hz, status;
+              SeekBar bar;
+              Button start;
+              ExecutorService pool = Executors.newSingleThreadExecutor();
+              Handler handler = new Handler(Looper.getMainLooper());
+              Runnable settle = () -> apply(bar.getProgress() + MIN);
+              int lastApplied = -1;
+
+              Shizuku.OnRequestPermissionResultListener permListener = (code, result) -> {
+                  if (code == REQ) runOnUiThread(this::refresh);
+              };
+              Shizuku.OnBinderReceivedListener binderListener = () -> runOnUiThread(this::refresh);
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("hz", MODE_PRIVATE);
+                  getWindow().setStatusBarColor(BG);
+                  getWindow().setNavigationBarColor(BG);
+
+                  FrameLayout stage = new FrameLayout(this);
+                  stage.setBackgroundColor(BG);
+
+                  final ImageView[] pics = new ImageView[PIC_X.length];
+                  for (int i = 0; i < pics.length; i++) {
+                      ImageView pic = new ImageView(this);
+                      pic.setImageResource(R.drawable.ic_launcher);
+                      pic.setAlpha(0.4f);
+                      pic.setRotation(PIC_TILT[i]);
+                      pic.setScaleX(PIC_SIZE[i]);
+                      pic.setScaleY(PIC_SIZE[i]);
+                      stage.addView(pic, new FrameLayout.LayoutParams(dp(120), dp(120)));
+                      pics[i] = pic;
+                  }
+                  stage.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                      int w = right - left;
+                      int h = bottom - top;
+                      for (int i = 0; i < pics.length; i++) {
+                          pics[i].setTranslationX(w * PIC_X[i] - dp(60));
+                          pics[i].setTranslationY(h * PIC_Y[i] - dp(60));
+                      }
+                  });
+
+                  LinearLayout page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setGravity(Gravity.CENTER);
+                  page.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+                  LinearLayout col = new LinearLayout(this);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  int w = Math.min(getResources().getDisplayMetrics().widthPixels - dp(48), dp(560));
+                  page.addView(col, new LinearLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  int saved = prefs.getInt("hz", 90);
+
+                  hz = new TextView(this);
+                  hz.setText(saved + " hz");
+                  hz.setTextSize(56);
+                  hz.setTextColor(TEXT);
+                  hz.setGravity(Gravity.CENTER);
+                  col.addView(hz, margin(ViewGroup.LayoutParams.WRAP_CONTENT, 0));
+
+                  bar = new SeekBar(this);
+                  bar.setMax(MAX - MIN);
+                  bar.setProgress(saved - MIN);
+                  bar.setProgressTintList(ColorStateList.valueOf(SHIZUKU));
+                  bar.setThumbTintList(ColorStateList.valueOf(SHIZUKU));
+                  bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean user) {
+                          hz.setText((p + MIN) + " hz");
+                          if (user) {
+                              handler.removeCallbacks(settle);
+                              handler.postDelayed(settle, SETTLE_MS);
+                          }
+                      }
+
+                      public void onStartTrackingTouch(SeekBar s) {
+                      }
+
+                      public void onStopTrackingTouch(SeekBar s) {
+                          handler.removeCallbacks(settle);
+                          apply(s.getProgress() + MIN);
+                      }
+                  });
+                  col.addView(bar, margin(dp(48), 28));
+
+                  status = new TextView(this);
+                  status.setTextSize(14);
+                  status.setTextColor(DIM);
+                  status.setGravity(Gravity.CENTER);
+                  col.addView(status, margin(ViewGroup.LayoutParams.WRAP_CONTENT, 24));
+
+                  start = new Button(this);
+                  start.setText("start shizuku");
+                  start.setAllCaps(false);
+                  start.setTextSize(16);
+                  start.setTextColor(TEXT);
+                  GradientDrawable outline = new GradientDrawable();
+                  outline.setColor(0x00000000);
+                  outline.setStroke(dp(2), SHIZUKU);
+                  outline.setCornerRadius(dp(6));
+                  start.setBackground(outline);
+                  start.setOnClickListener(v -> startShizuku());
+                  col.addView(start, margin(dp(52), 32));
+
+                  stage.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  setContentView(stage);
+
+                  try {
+                      Shizuku.addRequestPermissionResultListener(permListener);
+                      Shizuku.addBinderReceivedListenerSticky(binderListener);
+                  } catch (Throwable ignored) {
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  try {
+                      Shizuku.removeRequestPermissionResultListener(permListener);
+                      Shizuku.removeBinderReceivedListener(binderListener);
+                  } catch (Throwable ignored) {
+                  }
+                  handler.removeCallbacks(settle);
+                  pool.shutdown();
+                  super.onDestroy();
+              }
+
+              boolean ready() {
+                  try {
+                      return Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              void refresh() {
+                  boolean ok = ready();
+                  start.setVisibility(ok ? ViewGroup.GONE : ViewGroup.VISIBLE);
+                  if (ok) {
+                      say("", false);
+                  } else {
+                      say("shizuku not connected", true);
+                  }
+              }
+
+              void startShizuku() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          Intent i = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+                          if (i != null) {
+                              startActivity(i);
+                          } else {
+                              say("shizuku isn't installed", true);
+                          }
+                      } else if (Shizuku.shouldShowRequestPermissionRationale()) {
+                          say("allow this app inside shizuku", true);
+                      } else {
+                          Shizuku.requestPermission(REQ);
+                      }
+                  } catch (Throwable t) {
+                      say("shizuku isn't running", true);
+                  }
+              }
+
+              void apply(final int value) {
+                  if (value == lastApplied) return;
+                  prefs.edit().putInt("hz", value).apply();
+                  if (!ready()) {
+                      refresh();
+                      return;
+                  }
+                  lastApplied = value;
+                  pool.execute(() -> {
+                      try {
+                          String out = run("setprop debug.oculus.refreshRate " + value);
+                          runOnUiThread(() -> say(out, !out.isEmpty()));
+                      } catch (Throwable t) {
+                          lastApplied = -1;
+                          String m = t.getMessage() == null ? t.toString() : t.getMessage();
+                          runOnUiThread(() -> say(m, true));
+                      }
+                  });
+              }
+
+              String run(String cmd) throws Exception {
+                  Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
+                  m.setAccessible(true);
+                  Process p = (Process) m.invoke(null, new Object[]{new String[]{"sh", "-c", cmd}, null, null});
+                  String out = read(p.getInputStream());
+                  String err = read(p.getErrorStream());
+                  p.waitFor();
+                  return (out + "\n" + err).trim();
+              }
+
+              String read(InputStream in) throws Exception {
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  byte[] buf = new byte[512];
+                  int n;
+                  while ((n = in.read(buf)) != -1) o.write(buf, 0, n);
+                  return o.toString("UTF-8");
+              }
+
+              void say(String s, boolean bad) {
+                  status.setText(s.toLowerCase());
+                  status.setTextColor(bad ? ERROR : DIM);
+              }
+
+              int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              LinearLayout.LayoutParams margin(int h, int topDp) {
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h);
+                  p.topMargin = dp(topDp);
+                  return p;
+              }
+          }
+          HZSLIDER_EOF_2
+          mkdir -p app/src/main/res/drawable-nodpi
+          base64 -d > app/src/main/res/drawable-nodpi/ic_launcher.png <<'HZSLIDER_EOF_3'
+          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
+          HZSLIDER_EOF_3
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/styles.xml <<'HZSLIDER_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+              </style>
+          </resources>
+          HZSLIDER_EOF_4
+          cat > build.gradle <<'HZSLIDER_EOF_5'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          HZSLIDER_EOF_5
+          cat > gradle.properties <<'HZSLIDER_EOF_6'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          HZSLIDER_EOF_6
+          cat > settings.gradle <<'HZSLIDER_EOF_7'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'HZSlider'
+          include ':app'
+          HZSLIDER_EOF_7
+
+      - name: Build
+        working-directory: proj
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Name the APK
+        run: cp proj/app/build/outputs/apk/debug/app-debug.apk shizuku-sliderrr.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shizuku-sliderrr
+          path: shizuku-sliderrr.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: shizuku sliderrr build ${{ github.run_number }}
+          files: shizuku-sliderrr.apk
