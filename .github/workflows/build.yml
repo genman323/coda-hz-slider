@@ -1,8 +1,6 @@
 name: Build codahz
 
-# Paste this whole file into your repo as: .github/workflows/build.yml
-# It writes the Android project, compiles it, and publishes codahz.apk
-# under Releases (and as a downloadable build artifact).
+
 
 on:
   push:
